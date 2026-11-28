@@ -1,0 +1,218 @@
+name: static
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: static-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  GITLEAKS_VERSION: "8.30.1"
+  GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+  ACTIONLINT_VERSION: "1.7.12"
+  ACTIONLINT_SHA256: "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+  ZIZMOR_VERSION: "1.32.0"
+  SPECTRAL_VERSION: "6.17.1"
+  MOBSF_IMAGE: "opensecurity/mobile-security-framework-mobsf:v4.6.4"
+
+jobs:
+  secrets:
+    name: secrets (gitleaks)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install gitleaks (checksum verified)
+        run: |
+          set -euo pipefail
+          curl -sSfL -o gitleaks.tar.gz \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf gitleaks.tar.gz gitleaks
+          ./gitleaks version
+
+      - name: Scan history for secrets
+        run: |
+          set -euo pipefail
+          mkdir -p reports
+          ./gitleaks version > reports/gitleaks-version.txt
+          ./gitleaks detect --source . --redact \
+            --report-format json --report-path reports/gitleaks.json
+
+      - name: Hash reports
+        if: always()
+        run: bash scripts/hash-reports.sh reports secrets
+
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: static-secrets
+          path: reports/
+          retention-days: 30
+
+  workflows-lint:
+    name: workflows (actionlint + zizmor)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install actionlint (checksum verified)
+        run: |
+          set -euo pipefail
+          curl -sSfL -o actionlint.tar.gz \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          echo "${ACTIONLINT_SHA256}  actionlint.tar.gz" | sha256sum -c -
+          tar -xzf actionlint.tar.gz actionlint
+
+      - name: Run actionlint
+        run: |
+          set -euo pipefail
+          mkdir -p reports
+          ./actionlint -version > reports/actionlint-version.txt
+          ./actionlint -format '{{json .}}' > reports/actionlint.json
+          ./actionlint
+
+      - name: Install zizmor (version pinned)
+        run: python3 -m pip install --user "zizmor==${ZIZMOR_VERSION}"
+
+      - name: Run zizmor
+        run: |
+          set -euo pipefail
+          mkdir -p reports
+          "$HOME/.local/bin/zizmor" --version > reports/zizmor-version.txt
+          "$HOME/.local/bin/zizmor" --offline --format json .github/workflows > reports/zizmor.json || true
+          "$HOME/.local/bin/zizmor" --offline --min-severity medium .github/workflows
+
+      - name: Hash reports
+        if: always()
+        run: bash scripts/hash-reports.sh reports workflows-lint
+
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: static-workflows-lint
+          path: reports/
+          retention-days: 30
+
+  spec-lint:
+    name: OpenAPI (spectral)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Lint OpenAPI spec
+        run: |
+          set -euo pipefail
+          mkdir -p reports
+          npx --yes "@stoplight/spectral-cli@${SPECTRAL_VERSION}" --version > reports/spectral-version.txt
+          npx --yes "@stoplight/spectral-cli@${SPECTRAL_VERSION}" lint openapi/crapi-openapi.json \
+            --ruleset .spectral.yaml --fail-severity error \
+            --format json --output reports/spectral.json || true
+          npx --yes "@stoplight/spectral-cli@${SPECTRAL_VERSION}" lint openapi/crapi-openapi.json \
+            --ruleset .spectral.yaml --fail-severity error
+
+      - name: Hash reports
+        if: always()
+        run: bash scripts/hash-reports.sh reports spec-lint
+
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: static-spec-lint
+          path: reports/
+          retention-days: 30
+
+  mobsf:
+    name: APK (MobSF static)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify APK hash
+        run: |
+          set -euo pipefail
+          cd mobile
+          sha256sum -c InsecureBankv2.apk.sha256
+
+      - name: Start MobSF
+        run: |
+          set -euo pipefail
+          MOBSF_API_KEY="$(openssl rand -hex 32)"
+          echo "::add-mask::${MOBSF_API_KEY}"
+          echo "MOBSF_API_KEY=${MOBSF_API_KEY}" >> "$GITHUB_ENV"
+          docker run -d --name mobsf -p 127.0.0.1:8000:8000 \
+            -e MOBSF_API_KEY="${MOBSF_API_KEY}" "${MOBSF_IMAGE}"
+          for i in $(seq 1 60); do
+            if curl -sf -o /dev/null http://127.0.0.1:8000/; then
+              echo "MobSF up after ${i} tries"
+              exit 0
+            fi
+            sleep 5
+          done
+          docker logs mobsf
+          exit 1
+
+      - name: Scan APK
+        run: |
+          set -euo pipefail
+          mkdir -p reports
+          docker image inspect "${MOBSF_IMAGE}" --format '{{index .RepoDigests 0}}' > reports/mobsf-image-digest.txt
+          echo "${MOBSF_IMAGE}" > reports/mobsf-version.txt
+          UP="$(curl -sf -F "file=@mobile/InsecureBankv2.apk" \
+            -H "Authorization: ${MOBSF_API_KEY}" http://127.0.0.1:8000/api/v1/upload)"
+          HASH="$(echo "${UP}" | jq -r '.hash')"
+          curl -sf -X POST --data "hash=${HASH}" \
+            -H "Authorization: ${MOBSF_API_KEY}" http://127.0.0.1:8000/api/v1/scan > /dev/null
+          curl -sf -X POST --data "hash=${HASH}" \
+            -H "Authorization: ${MOBSF_API_KEY}" \
+            http://127.0.0.1:8000/api/v1/report_json -o reports/mobsf.json
+          curl -sf -X POST --data "hash=${HASH}" \
+            -H "Authorization: ${MOBSF_API_KEY}" \
+            http://127.0.0.1:8000/api/v1/download_pdf -o reports/mobsf.pdf
+
+      - name: Threshold (no regression vs baseline)
+        run: bash scripts/mobsf-threshold.sh reports/mobsf.json mobile/baseline.json
+
+      - name: Hash reports
+        if: always()
+        run: bash scripts/hash-reports.sh reports mobsf
+
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: static-mobsf
+          path: reports/
+          retention-days: 30

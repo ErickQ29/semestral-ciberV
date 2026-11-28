@@ -1,0 +1,113 @@
+name: passive
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: passive-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  TARGET: "http://localhost:8888"
+  # En Docker Hub solo crapi-identity tiene el tag 1.1.6; el resto no publico la release.
+  # Por eso todas las imagenes van fijadas por digest (latest al 2025-09-22) en el compose.
+  CRAPI_VERSION: "compose v1.1.6, imagenes por digest"
+  ZAP_IMAGE: "ghcr.io/zaproxy/zaproxy:2.17.0"
+
+jobs:
+  zap-baseline:
+    name: ZAP baseline (crAPI)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Scope check
+        run: bash scripts/check-scope.sh "${TARGET}"
+
+      - name: Start crAPI
+        run: |
+          set -euo pipefail
+          docker compose -f staging/docker-compose.yml --compatibility up -d
+          for i in $(seq 1 90); do
+            if curl -sf -o /dev/null "${TARGET}/"; then
+              echo "crAPI up after ${i} tries"
+              exit 0
+            fi
+            sleep 5
+          done
+          docker compose -f staging/docker-compose.yml logs --tail=100
+          exit 1
+
+      - name: ZAP baseline
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          mkdir -p reports
+          chmod 777 reports
+          cp .zap/rules.tsv reports/rules.tsv
+          docker pull "${ZAP_IMAGE}"
+          ZAP_DIGEST="$(docker image inspect "${ZAP_IMAGE}" --format '{{index .RepoDigests 0}}')"
+          {
+            echo "date_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "scanner=${ZAP_IMAGE}"
+            echo "scanner_digest=${ZAP_DIGEST}"
+            echo "crapi_version=${CRAPI_VERSION}"
+            echo "target=${TARGET}"
+            echo "run_url=${RUN_URL}"
+            echo "commit=${GITHUB_SHA}"
+          } > reports/evidence.txt
+          set +e
+          docker run --rm --network host -v "${PWD}/reports:/zap/wrk:rw" "${ZAP_IMAGE}" \
+            zap-baseline.py -t "${TARGET}" -c rules.tsv -I \
+            -r zap-baseline.html -J zap-baseline.json -w zap-baseline.md
+          ZAP_RC=$?
+          set -e
+          echo "zap_exit_code=${ZAP_RC}" >> reports/evidence.txt
+          echo "ZAP exit code: ${ZAP_RC} (0 pasa, 1 falla por reglas FAIL, 2 solo avisos)"
+          echo "${ZAP_RC}" > reports/zap-exit-code.txt
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "## ZAP baseline"
+            echo '```'
+            cat reports/evidence.txt
+            echo '```'
+            if [ -f reports/zap-baseline.md ]; then cat reports/zap-baseline.md; fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Hash reports
+        if: always()
+        run: bash scripts/hash-reports.sh reports zap-baseline
+
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: passive-zap-baseline
+          path: reports/
+          retention-days: 30
+
+      - name: Enforce threshold
+        run: |
+          set -euo pipefail
+          RC="$(cat reports/zap-exit-code.txt)"
+          if [ "${RC}" = "1" ] || [ "${RC}" -ge 3 ]; then
+            echo "::error::ZAP baseline fallo el umbral (exit ${RC})"
+            exit 1
+          fi
+
+      - name: Stop crAPI
+        if: always()
+        run: docker compose -f staging/docker-compose.yml down -v
