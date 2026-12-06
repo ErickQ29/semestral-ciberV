@@ -1,0 +1,6 @@
+extends: ["spectral:oas"]
+rules:
+  # Los ejemplos de la spec de crAPI (un tercero) no validan contra sus propios
+  # esquemas. Es un defecto cosmetico de la spec, no un hallazgo de seguridad,
+  # asi que baja a warning. El resto de reglas siguen como error.
+  oas3-valid-schema-example: warn
