@@ -222,7 +222,7 @@ services:
   # Remediacion de los hallazgos de ZAP baseline (CSP, anti-clickjacking, nosniff).
   security-proxy:
     container_name: security-proxy
-    image: nginx@sha256:8eb04fe3b385090e9aa02961f77398ad09b6bf33ab07f6669a5bb7acce22c0d3
+    image: nginx@sha256:6a3df739b6312289e87d70947d900669c1b3087474ece5814b9c01bbf2e6dde3
     ports:
       - "${LISTEN_IP:-127.0.0.1}:8888:80"
     volumes:
