@@ -1,0 +1,208 @@
+name: active
+
+# Escaneo activo (ZAP full + API scan). Solo manual, solo desde main y con
+# aprobacion obligatoria del environment staging-active (revisor distinto de quien lo dispara).
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "URL a escanear (debe estar listada en scope/scope.txt)"
+        required: true
+        default: "http://localhost:8888"
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: active
+  cancel-in-progress: false
+
+env:
+  ZAP_IMAGE: "ghcr.io/zaproxy/zaproxy:2.17.0"
+  CRAPI_VERSION: "compose v1.1.6, imagenes por digest"
+
+jobs:
+  scope:
+    name: Scope check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Solo desde main
+        env:
+          GIT_REF: ${{ github.ref }}
+        run: |
+          if [ "${GIT_REF}" != "refs/heads/main" ]; then
+            echo "::error::El escaneo activo solo corre desde main (ref: ${GIT_REF})"
+            exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Scope check
+        env:
+          TARGET: ${{ inputs.target }}
+        run: bash scripts/check-scope.sh "${TARGET}"
+
+  zap-active:
+    name: ZAP active (full + API)
+    needs: scope
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    environment: staging-active
+    permissions:
+      contents: read
+    env:
+      TARGET: ${{ inputs.target }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Scope check (otra vez, ya aprobado)
+        run: bash scripts/check-scope.sh "${TARGET}"
+
+      - name: Start crAPI
+        run: |
+          set -euo pipefail
+          docker compose -f staging/docker-compose.yml --compatibility up -d
+          for i in $(seq 1 90); do
+            if curl -sf -o /dev/null "${TARGET}/"; then
+              echo "crAPI up after ${i} tries"
+              exit 0
+            fi
+            sleep 5
+          done
+          docker compose -f staging/docker-compose.yml logs --tail=100
+          exit 1
+
+      - name: Create throwaway test user
+        run: |
+          set -euo pipefail
+          EMAIL="zap-$(date +%s)@example.com"
+          PASS="$(openssl rand -hex 8)Aa1!"
+          NUMBER="507$(shuf -i 1000000-9999999 -n 1)"
+          BODY="$(jq -n --arg n zap --arg e "${EMAIL}" --arg p "${NUMBER}" --arg w "${PASS}" \
+            '{name:$n,email:$e,number:$p,password:$w}')"
+          curl -sS -f -o /dev/null -X POST "${TARGET}/identity/api/auth/signup" \
+            -H 'Content-Type: application/json' -d "${BODY}"
+          LOGIN="$(jq -n --arg e "${EMAIL}" --arg w "${PASS}" '{email:$e,password:$w}')"
+          TOKEN="$(curl -sS -f -X POST "${TARGET}/identity/api/auth/login" \
+            -H 'Content-Type: application/json' -d "${LOGIN}" | jq -r '.token // empty')"
+          if [ -z "${TOKEN}" ]; then
+            echo "::error::No se obtuvo token de login; el API scan no tendria autenticacion"
+            exit 1
+          fi
+          echo "::add-mask::${TOKEN}"
+          echo "ZAP_TOKEN=${TOKEN}" >> "${GITHUB_ENV}"
+
+      - name: ZAP full scan and API scan
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          TRIGGERED_BY: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          mkdir -p reports
+          chmod 777 reports
+          cp openapi/crapi-openapi.json reports/crapi-openapi.json
+          docker pull "${ZAP_IMAGE}"
+          ZAP_DIGEST="$(docker image inspect "${ZAP_IMAGE}" --format '{{index .RepoDigests 0}}')"
+          {
+            echo "date_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "scanner=${ZAP_IMAGE}"
+            echo "scanner_digest=${ZAP_DIGEST}"
+            echo "crapi_version=${CRAPI_VERSION}"
+            echo "target=${TARGET}"
+            echo "triggered_by=${TRIGGERED_BY}"
+            echo "run_url=${RUN_URL}"
+            echo "commit=${GITHUB_SHA}"
+          } > reports/evidence.txt
+
+          HOSTPORT="${TARGET#http://}"
+          AUTH_OPTS="-config replacer.full_list(0).description=auth -config replacer.full_list(0).enabled=true -config replacer.full_list(0).matchtype=REQ_HEADER -config replacer.full_list(0).matchstr=Authorization -config replacer.full_list(0).regex=false -config replacer.full_list(0).replacement=Bearer ${ZAP_TOKEN}"
+
+          set +e
+          docker run --rm --network host -v "${PWD}/reports:/zap/wrk:rw" "${ZAP_IMAGE}" \
+            zap-full-scan.py -t "${TARGET}" -m 3 -I \
+            -r zap-full.html -J zap-full.json -w zap-full.md \
+            -z "-config scanner.maxScanDurationInMins=20"
+          FULL_RC=$?
+          docker run --rm --network host -v "${PWD}/reports:/zap/wrk:rw" "${ZAP_IMAGE}" \
+            zap-api-scan.py -t crapi-openapi.json -f openapi -O "${HOSTPORT}" -I \
+            -r zap-api.html -J zap-api.json -w zap-api.md \
+            -z "-config scanner.maxScanDurationInMins=20 ${AUTH_OPTS}"
+          API_RC=$?
+          set -e
+
+          {
+            echo "zap_full_exit_code=${FULL_RC}"
+            echo "zap_api_exit_code=${API_RC}"
+          } >> reports/evidence.txt
+          echo "${FULL_RC} ${API_RC}" > reports/zap-exit-codes.txt
+          echo "ZAP exit codes: full=${FULL_RC} api=${API_RC} (3 o mas = el escaneo no corrio bien)"
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "## ZAP active"
+            echo '```'
+            cat reports/evidence.txt
+            echo '```'
+            for f in reports/zap-full.md reports/zap-api.md; do
+              if [ -f "${f}" ]; then cat "${f}"; fi
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Hash reports
+        if: always()
+        run: bash scripts/hash-reports.sh reports zap-active
+
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: active-zap
+          path: reports/
+          retention-days: 30
+
+      - name: Enforce threshold
+        run: |
+          set -euo pipefail
+          read -r FULL_RC API_RC < reports/zap-exit-codes.txt
+          if [ "${FULL_RC}" -ge 3 ] || [ "${API_RC}" -ge 3 ]; then
+            echo "::error::Un escaneo ZAP fallo (full=${FULL_RC}, api=${API_RC})"
+            exit 1
+          fi
+          bash scripts/zap-threshold.sh reports .zap/active-baseline.json
+
+      - name: Stop crAPI
+        if: always()
+        run: docker compose -f staging/docker-compose.yml down -v
+
+  promote:
+    name: Promote (production-sim)
+    needs: [scope, zap-active]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: production-sim
+    permissions: {}
+    steps:
+      - name: Simulated promotion
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          {
+            echo "## Promocion simulada a produccion"
+            echo "No se despliega nada real. Este job solo corre si el scope check y el escaneo activo pasaron."
+            echo ""
+            echo "- Commit: \`${GITHUB_SHA}\`"
+            echo "- Run: ${RUN_URL}"
+            echo "- Fecha UTC: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "Promocion simulada OK"
