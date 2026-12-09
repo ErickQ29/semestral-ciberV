@@ -1,108 +1,89 @@
-# ToadSec Linux
+# semestral-ciberV — Pipeline OWASP con GitHub Actions
 
-A Debian-based cybersecurity distribution built with `live-build`, featuring a curated set of penetration testing, forensics, and network analysis tools on top of a GNOME desktop.
+Proyecto semestral de Ciberseguridad V. Un pipeline de GitHub Actions que escanea dos aplicaciones vulnerables a propósito, bloquea los cambios que no cumplen los umbrales y guarda evidencia verificable de cada corrida.
 
-## Overview
+> Las aplicaciones objetivo son vulnerables **a propósito**. Solo se escanea `http://localhost:8888`, dentro del runner de GitHub o en la máquina local. Nunca se expone a internet (el compose escucha en `127.0.0.1` por defecto).
 
-ToadSec Linux is a custom Debian 13 (trixie) distribution designed for cybersecurity coursework and practice. It ships with a GNOME desktop environment, frog-themed branding, and a package list focused on network reconnaissance, exploitation, forensics, and system hardening.
+## Objetivos y versiones
 
-The distro is built entirely from a `live-build` recipe, producing a bootable live/installable ISO with Debian's native `debian-installer` for the install process (no third-party installer frontend).
+| Objetivo | Qué cubre | Versión |
+|---|---|---|
+| [OWASP crAPI](https://github.com/OWASP/crAPI) | Web y API (trae OpenAPI) | compose v1.1.6, las 11 imágenes fijadas por digest |
+| InsecureBankv2 (APK) | Móvil, análisis estático con MobSF | `mobile/InsecureBankv2.apk` con su `.sha256` |
 
-- **Base**: Debian 13 (trixie)
-- **Hostname**: `toadsec`
-- **Desktop Environment**: GNOME (`task-gnome-desktop`) with GDM3 as the display manager
-- **Branding**: Frog logo, dark theme, custom wallpaper and login screen background
-- **Build system**: `live-build`
+## Marcos OWASP
 
-## Features
+Web Top 10 2021 · API Security Top 10 2023 · Mobile Top 10 2024 · CI/CD Top 10 2022.
 
-- Full GNOME desktop environment out of the box
-- Custom ASCII branding on login via `fastfetch` (rendered with the `pagga` font through `toilet`)
-- Custom `/etc/os-release` identifying the system as ToadSec Linux while retaining Debian ID compatibility for package repositories
-- Custom GRUB distributor branding
-- Custom desktop wallpaper and GDM login screen background, applied via `dconf` overrides
-- Curated cybersecurity tool package list, installed at build time
+## Workflows
 
-## Included Tools
+| Workflow | Disparador | Qué hace |
+|---|---|---|
+| `static.yml` | `pull_request` | gitleaks (secretos), actionlint + zizmor (workflows), Spectral (OpenAPI), MobSF (APK) |
+| `passive.yml` | `pull_request` | Verifica el scope, levanta crAPI en el runner y corre ZAP baseline |
+| `active.yml` | `workflow_dispatch` (solo desde `main`) | Scope check, luego ZAP full + API scan autenticado con aprobación obligatoria (environment `staging-active`, revisor distinto de quien lo dispara) |
+| `promote` | dentro de `active.yml` | Job final que solo corre si el scope check y el escaneo activo pasan (environment `production-sim`); no despliega nada real |
 
-ToadSec Linux ships with the following tools pre-installed:
+## Umbrales (qué bloquea)
 
-**Network reconnaissance & analysis**
-`nmap`, `whois`, `dnsutils`, `wireshark`, `tcpdump`, `netcat`
+crAPI e InsecureBankv2 son vulnerables por diseño, así que "cero hallazgos" nunca pasaría. Los umbrales son:
 
-**Web application testing**
-`sqlmap`, `gobuster`
+- **ZAP:** `.zap/rules.tsv` marca como FAIL reglas concretas (10020 Anti-clickjacking, 10021 X-Content-Type-Options, 10038 CSP).
+- **MobSF:** falla si los hallazgos High superan la línea base guardada en `mobile/baseline.json` (7 High).
 
-**Forensics**
-`autopsy`, `sleuthkit`, `binwalk`, `foremost`
+## Ejecuciones y remediación
 
-**System hardening & intrusion detection**
-`fail2ban`, `chkrootkit`, `rkhunter`, `lynis`, `openscap-scanner`
+| N° | Ejecución | Resultado |
+|---|---|---|
+| 1 | [passive #1](https://github.com/ErickQ29/semestral-ciberV/actions/runs/46192479222) | **Bloquea** (exit 1): faltaban las cabeceras de las reglas 10020, 10021 y 10038 |
+| 2 | [passive #2](https://github.com/ErickQ29/semestral-ciberV/actions/runs/46547117727) | **Pasa**, tras la remediación |
+| 3 | active | En desarrollo (rama `feat/active-promote`) |
 
-**Exploitation**
-Metasploit Framework (installed via the official `msfinstall` script during the build process, not from Debian repos)
+**Remediación (A05, Security Misconfiguration):** se agregó un proxy inverso nginx delante de crAPI (`staging/nginx/security-headers.conf`) que añade CSP, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, Referrer-Policy, Permissions-Policy, COOP y CORP, y oculta la versión del servidor (`server_tokens off`). Se corrigió la configuración y no el código de crAPI.
 
-**Infrastructure & utilities**
-`docker`, `wireguard`, `fastfetch`, `kitty`
+Compromiso conocido: la CSP usa `style-src 'unsafe-inline'` porque crAPI aplica estilos en línea; sin eso se rompe la interfaz.
 
-## Building from Source
+## Controles de seguridad del pipeline (CI/CD)
 
-### Requirements
+- `permissions: contents: read` en cada job y `persist-credentials: false` en el checkout.
+- Acciones fijadas por SHA completo; imágenes por digest; herramientas con versión exacta (gitleaks 8.30.1, actionlint 1.7.12, zizmor 1.32.0, Spectral CLI 6.17.1, ZAP 2.17.0, MobSF v4.6.4, nginx 1.30.8). Dependabot revisa las actualizaciones.
+- Disparador `pull_request` (nunca `pull_request_target`) y sin secretos en los escaneos.
+- `scripts/check-scope.sh` rechaza cualquier objetivo que no esté en `scope/scope.txt`.
+- Cada reporte se hashea con SHA-256 y se verifica con `sha256sum -c`; los artefactos se retienen 30 días.
+- Runner hosted de GitHub, efímero y sin `--privileged`.
 
-- A Debian or Debian-based build host with `live-build` installed
-- Root or sudo access on the build machine
-- Sufficient disk space for the build chroot and resulting ISO (recommended: 15+ GB free)
-
-### Build Steps
-
-1. Clone or set up the `live-build` recipe directory (`toadsec-iso/`).
-2. Review `config/package-lists/toadsec.list.chroot` to confirm the package list matches what you want in the image.
-3. Run the build:
-   ```
-   sudo lb clean
-   sudo lb build
-   ```
-4. On success, `live-build` produces a bootable `.hybrid.iso` in the project root.
-
-### Repository Structure
+## Estructura del repositorio
 
 ```
-toadsec-iso/
-├── config/
-│   ├── package-lists/
-│   │   └── toadsec.list.chroot          # Package list installed into the image
-│   ├── includes.chroot_after_packages/  # Files copied into the image after package install
-│   │   └── etc/
-│   │       ├── motd                     # Custom ASCII branding (toilet, pagga font)
-│   │       ├── os-release                # ToadSec Linux identity, Debian-compatible ID
-│   │       ├── default/grub              # GRUB_DISTRIBUTOR override
-│   │       ├── dconf/db/local.d/         # GNOME wallpaper override
-│   │       ├── dconf/profile/user
-│   │       ├── gdm3/greeter.dconf-defaults  # GDM login background
-│   │       └── sudoers.d/toadsec-ufw     # NOPASSWD rule for ufw status (fastfetch)
-│   ├── includes.installer/
-│   │   └── preseed.cfg                   # Debconf preseeding for the installer
-│   └── hooks/normal/
-│       ├── 9100-metasploit.hook.chroot   # Installs Metasploit via official installer
-│       └── 9200-dconf-update.hook.chroot # Compiles dconf overrides into the image
+.github/workflows/   static.yml, passive.yml
+.github/dependabot.yml
+.zap/rules.tsv       reglas de ZAP que bloquean
+.spectral.yaml       reglas de Spectral
+scope/scope.txt      única URL escaneable
+scripts/             check-scope.sh, hash-reports.sh, mobsf-threshold.sh
+staging/             docker-compose.yml de crAPI (digests) y proxy nginx
+openapi/             crapi-openapi.json (v1.1.6)
+mobile/              APK, su hash y baseline.json
 ```
 
-## Design Notes
+## Correr crAPI en local
 
-- GNOME was chosen as the desktop environment after KDE with SDDM and the Calamares installer were dropped due to repeated branding failures caused by Calamares module timing issues.
-- The install process uses Debian's native `debian-installer` rather than Calamares.
-- The Debian `ID` field in `/etc/os-release` is intentionally kept as `debian` (rather than a custom ID) to preserve compatibility with Debian package repositories, while `NAME` is set to "ToadSec Linux" for display purposes.
-- A `dconf update` hook runs during the build to ensure dconf overrides (wallpaper, GNOME settings) are actually compiled into the image database, since dropping override files alone is not sufficient.
+Requiere Docker Desktop corriendo.
 
-## Known Issues
+```powershell
+docker compose -f staging/docker-compose.yml --compatibility up -d
+curl.exe -sI http://localhost:8888
+docker compose -f staging/docker-compose.yml down -v
+```
 
-- `fastfetch`'s firewall status line invokes `sudo ufw status`, which currently prompts for a password on a fresh install. This is because `debian-installer` does not automatically add the created user to the `sudo` group (unlike Calamares, which did this automatically). A preseed line such as `d-i passwd/user-default-groups string sudo`, or a manual `usermod` step post-install, is needed to fix this.
-- The boot menu's large header text ("Debian GNU/Linux") is sourced from a hardcoded `_PROJECT` variable inside `/usr/lib/live/build/binary_syslinux` on the build machine itself, not from the recipe. Changing it requires editing that file directly on the build host and is not portable — it needs to be redone on any new build machine or after reinstalling `live-build`.
+La primera vez tarda 1 o 2 minutos hasta que `crapi-web` queda healthy. La respuesta del `curl` debe traer `Server: nginx` (sin número) y las cabeceras de seguridad. El correo de verificación del registro llega a MailHog en `http://localhost:8025`.
 
-## Attribution
+## Estado
 
-ToadSec Linux began as a joke rice request from classmates and a cybersecurity professor, inspired by "Hannah Montana Linux"-style themed distros, built for an unnamed security group/brand.
-
-## License
-
-Built on Debian GNU/Linux. Refer to individual package licenses for included software. Custom branding assets (wallpapers, logo) are original to this project.
+- [x] Repo, workflows estático y pasivo, crAPI fijada por digest
+- [x] Run que bloquea (1) y run que pasa tras la remediación (2)
+- [x] PR #1 revisado y aprobado por la compañera, mergeado a `main` con merge commit
+- [x] `main` protegida por ruleset: PR con 1 aprobación, aprobación del push más reciente, 5 checks obligatorios, sin force push
+- [x] Environments `staging-active` (revisor obligatorio, sin autorrevisión, sin bypass de administradores, solo `main`) y `production-sim`
+- [ ] `active.yml`, job `promote` y `CODEOWNERS` (rama `feat/active-promote`)
+- [ ] Corrida con scope rechazado a propósito y corrida activa aprobada
