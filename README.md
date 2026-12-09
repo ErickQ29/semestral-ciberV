@@ -55,12 +55,12 @@ Compromiso conocido: la CSP usa `style-src 'unsafe-inline'` porque crAPI aplica 
 ## Estructura del repositorio
 
 ```
-.github/workflows/   static.yml, passive.yml
-.github/dependabot.yml
+.github/workflows/   static.yml, passive.yml, active.yml
+.github/dependabot.yml, .github/CODEOWNERS
 .zap/rules.tsv       reglas de ZAP que bloquean
 .spectral.yaml       reglas de Spectral
 scope/scope.txt      única URL escaneable
-scripts/             check-scope.sh, hash-reports.sh, mobsf-threshold.sh
+scripts/             check-scope.sh, hash-reports.sh, mobsf-threshold.sh, zap-threshold.sh
 staging/             docker-compose.yml de crAPI (digests) y proxy nginx
 openapi/             crapi-openapi.json (v1.1.6)
 mobile/              APK, su hash y baseline.json
