@@ -1,0 +1,8 @@
+# Cambios a la automatizacion, el alcance y la infraestructura de staging
+# requieren la revision de un owner (la regla de 1 aprobacion exige que
+# apruebe alguien distinto de quien hizo el push).
+/.github/ @ErickQ29 @btiy
+/scripts/ @ErickQ29 @btiy
+/scope/ @ErickQ29 @btiy
+/.zap/ @ErickQ29 @btiy
+/staging/ @ErickQ29 @btiy
