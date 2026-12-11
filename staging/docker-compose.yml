@@ -243,7 +243,7 @@ services:
 
   postgresdb:
     container_name: postgresdb
-    image: 'postgres@sha256:c0e9c0e9bac7e4c1834b698217a03ee5c708de30d313c84a506972de0e24b059'
+    image: 'postgres@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e'
     command: ["postgres", "-c", "max_connections=500"]
     environment:
       POSTGRES_USER: admin
